@@ -3,19 +3,133 @@
 #include <X11/Xlib.h>
 #include <X11/Xatom.h>
 #include <cstring>
+#include <ctime>
+#include <cstdio>
+#include <cctype>
+#include <cerrno>
+#include <unistd.h>
+#include <fcntl.h>
+#include <sys/wait.h>
+
+void nwm::bar_update_volume(Base &base) {
+    static pid_t vol_pid = 0;
+    static int vol_fd = -1;
+    char out[2048] = "";
+    ssize_t r;
+    char buf[256];
+
+    if (vol_pid == 0) {
+        int pipefd[2];
+        if (pipe(pipefd) == -1) return;
+        pid_t pid = fork();
+        if (pid == -1) {
+            close(pipefd[0]); close(pipefd[1]);
+            return;
+        }
+        if (pid == 0) {
+            close(pipefd[0]);
+            dup2(pipefd[1], STDOUT_FILENO);
+            // Do NOT redirect stderr: error messages would be parsed as 0% volume.
+            close(pipefd[1]);
+            execl("/usr/bin/wpctl", "wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@", (char *)NULL);
+            _exit(127);
+        }
+        close(pipefd[1]);
+        vol_pid = pid;
+        vol_fd = pipefd[0];
+        int flags = fcntl(vol_fd, F_GETFL, 0);
+        if (flags != -1)
+            fcntl(vol_fd, F_SETFL, flags | O_NONBLOCK);
+    }
+
+    while ((r = read(vol_fd, buf, sizeof(buf) - 1)) > 0) {
+        buf[r] = '\0';
+        strncat(out, buf, sizeof(out) - strlen(out) - 1);
+    }
+    if (r == -1 && (errno == EAGAIN || errno == EWOULDBLOCK))
+        return;
+    if (r == 0) {
+        close(vol_fd);
+        vol_fd = -1;
+        int st;
+        pid_t res = waitpid(vol_pid, &st, WNOHANG);
+        if (res == -1 || res > 0)
+            vol_pid = 0;
+    }
+    if (out[0] == '\0') return;
+
+    float vol = 0.0f;
+    int muted = 0;
+    if (strstr(out, "[MUTED]")) muted = 1;
+
+    char *pct = strchr(out, '%');
+    if (pct) {
+        char *q = pct - 1;
+        while (q > out && isspace((unsigned char)*q)) q--;
+        char *start = q;
+        while (start > out && (isdigit((unsigned char)*(start - 1)) || *(start - 1) == '.'))
+            start--;
+        size_t len = (size_t)(q - start + 1);
+        if (len > 0 && len < 64) {
+            char numbuf[64] = {0};
+            memcpy(numbuf, start, len);
+            float perc = 0.0f;
+            if (sscanf(numbuf, "%f", &perc) == 1)
+                vol = perc > 1.0f ? perc / 100.0f : perc;
+        }
+    } else {
+        char *p = strstr(out, "Volume:");
+        if (p) {
+            p += 7;
+            while (*p && isspace((unsigned char)*p)) p++;
+            float tmp = 0.0f;
+            if (sscanf(p, "%f", &tmp) == 1) {
+                if (tmp > 2.0f) vol = tmp / 100.0f;
+                else if (tmp > 1.0f) vol = tmp;
+                else vol = tmp;
+            }
+        } else {
+            float tmp = 0.0f;
+            if (sscanf(out, "%f", &tmp) == 1) {
+                if (tmp > 2.0f) vol = tmp / 100.0f;
+                else if (tmp > 1.0f) vol = tmp;
+                else vol = tmp;
+            }
+        }
+    }
+
+    int percent = (int)(vol * 100.0f + 0.5f);
+    char vbuf[32];
+    snprintf(vbuf, sizeof(vbuf), "VOL: %d%%%s", percent, muted ? " (M)" : "");
+    base.bar.volume_text = vbuf;
+}
 
 void nwm::bar_init(Base &base) {
     base.bar.height = base.bar_height;
-    base.bar.width = WIDTH(base.display, base.screen);
-    base.bar.x = 0;
     base.bar.hover_segment = -1;
     base.bar.systray_width = 0;
     base.bar.status_text = "";
+    // Volume text is populated on the first event-loop tick via bar_update_volume.
+    // Doing a sync read here races with PipeWire's volume-restore and shows 0%.
+    base.bar.volume_text = "VOL";
 
-    if (base.bar_position == 1) {
-        base.bar.y = HEIGHT(base.display, base.screen) - base.bar_height;
+    Monitor *mon = get_current_monitor(base);
+    if (mon) {
+        base.bar.width = mon->width;
+        base.bar.x = mon->x;
+        if (base.bar_position == 1) {
+            base.bar.y = mon->y + mon->height - base.bar_height;
+        } else {
+            base.bar.y = mon->y;
+        }
     } else {
-        base.bar.y = 0;
+        base.bar.width = WIDTH(base.display, base.screen);
+        base.bar.x = 0;
+        if (base.bar_position == 1) {
+            base.bar.y = HEIGHT(base.display, base.screen) - base.bar_height;
+        } else {
+            base.bar.y = 0;
+        }
     }
 
     XSetWindowAttributes attrs;
@@ -64,6 +178,24 @@ void nwm::bar_init(Base &base) {
     create_color(base.bar_accent_color, base.bar.xft_accent);
 
     bar_update_status_text(base);
+}
+
+void nwm::bar_update_geometry(Base &base) {
+    Monitor *mon = get_current_monitor(base);
+    if (!mon) return;
+
+    base.bar.width = mon->width;
+    base.bar.x = mon->x;
+    if (base.bar_position == 1) {
+        base.bar.y = mon->y + mon->height - base.bar_height;
+    } else {
+        base.bar.y = mon->y;
+    }
+
+    XMoveResizeWindow(base.display, base.bar.window,
+                      base.bar.x, base.bar.y,
+                      base.bar.width, base.bar.height);
+    XRaiseWindow(base.display, base.bar.window);
 }
 
 void nwm::bar_cleanup(Base &base) {
@@ -131,6 +263,25 @@ void nwm::bar_draw(Base &base) {
 
     int x_offset = 0;
     int y_offset = base.bar.height / 2 + 6;
+
+    // Draw date/time in top left
+    {
+        time_t now = time(nullptr);
+        struct tm *tm_info = localtime(&now);
+        char time_buf[64];
+        strftime(time_buf, sizeof(time_buf), "%a %b %d %I:%M %p", tm_info);
+        std::string time_str(time_buf);
+
+        XGlyphInfo time_ext;
+        XftTextExtentsUtf8(base.display, base.xft_font,
+                          (XftChar8*)time_str.c_str(), time_str.length(),
+                          &time_ext);
+
+        XftDrawStringUtf8(pixmap_draw, &base.bar.xft_fg, base.xft_font,
+                         x_offset + 8, y_offset,
+                         (XftChar8*)time_str.c_str(), time_str.length());
+        x_offset += time_ext.width + 16;
+    }
 
     for (size_t i = 0; i < base.workspaces.size(); ++i) {
         std::string ws_label = base.widget[i % base.widget.size()];
@@ -238,7 +389,17 @@ void nwm::bar_draw(Base &base) {
         status_width = status_extents.width + 20;
     }
 
-    int title_bar_width = base.bar.width - x_offset - status_width - base.bar.systray_width;
+    int volume_width = 0;
+    if (!base.bar.volume_text.empty()) {
+        XGlyphInfo vol_extents;
+        XftTextExtentsUtf8(base.display, base.xft_font,
+                          (XftChar8*)base.bar.volume_text.c_str(),
+                          base.bar.volume_text.length(),
+                          &vol_extents);
+        volume_width = vol_extents.width + 20;
+    }
+
+    int title_bar_width = base.bar.width - x_offset - status_width - volume_width - base.bar.systray_width;
 
     XSetForeground(base.display, gc, base.bar.xft_active.pixel);
     XFillRectangle(base.display, pixmap, gc,
@@ -256,6 +417,22 @@ void nwm::bar_draw(Base &base) {
         XftDrawStringUtf8(pixmap_draw, &base.bar.xft_fg, base.xft_font,
                          x_offset + 8, y_offset,
                          (XftChar8*)window_title.c_str(), window_title.length());
+    }
+
+    if (!base.bar.volume_text.empty()) {
+        int vol_x = base.bar.width - status_width - volume_width - base.bar.systray_width;
+        XftDrawStringUtf8(pixmap_draw, &base.bar.xft_fg, base.xft_font,
+                         vol_x + 10, y_offset,
+                         (XftChar8*)base.bar.volume_text.c_str(),
+                         base.bar.volume_text.length());
+        BarSegment vseg;
+        vseg.x = vol_x;
+        vseg.y = 0;
+        vseg.width = volume_width;
+        vseg.height = base.bar.height;
+        vseg.workspace_index = -1;
+        vseg.type = BarSegment::VOLUME;
+        base.bar.segments.push_back(vseg);
     }
 
     if (!base.bar.status_text.empty()) {
@@ -295,6 +472,16 @@ void nwm::bar_handle_click(Base &base, int x, int y, int button) {
                     switch_workspace((void*)&seg.workspace_index, base);
                 }
                 break;
+            } else if (seg.type == BarSegment::VOLUME) {
+                pid_t pid = fork();
+                if (pid == 0) {
+                    execl("/usr/bin/wpctl", "wpctl", "set-mute",
+                          "@DEFAULT_AUDIO_SINK@", "toggle", (char *)NULL);
+                    _exit(127);
+                }
+                bar_update_volume(base);
+                bar_draw(base);
+                break;
             }
         }
     }
@@ -306,15 +493,78 @@ void nwm::bar_handle_motion(Base &base, int x, int y) {
     (void)y;
 }
 
-void nwm::bar_handle_scroll(Base &base, int direction) {
-    int next_ws = base.current_workspace;
+void nwm::bar_adjust_volume(Base &base, int delta_pct) {
+    const char *delta = (delta_pct > 0) ? "5%+" : "5%-";
+    pid_t pid = fork();
+    if (pid == 0) {
+        execl("/usr/bin/wpctl", "wpctl", "set-volume", "-l", "1.5",
+              "@DEFAULT_AUDIO_SINK@", delta, (char *)NULL);
+        _exit(127);
+    }
+    // Optimistic display: update volume_text immediately so the bar reflects
+    // the change now, rather than waiting for the async wpctl get-volume.
+    const std::string &vt = base.bar.volume_text;
+    bool muted = strstr(vt.c_str(), "(M)") != nullptr;
+    int cur_pct = -1;
+    const char *colon = strchr(vt.c_str(), ':');
+    if (colon) sscanf(colon + 2, "%d", &cur_pct);
+    if (cur_pct >= 0) {
+        int new_pct = cur_pct + delta_pct;
+        if (new_pct < 0) new_pct = 0;
+        if (new_pct > 150) new_pct = 150;
+        char buf[32];
+        snprintf(buf, sizeof(buf), "VOL: %d%%%s", new_pct, muted ? " (M)" : "");
+        base.bar.volume_text = buf;
+    }
+    bar_draw(base);
+    bar_update_volume(base); // async refresh to correct for rounding/external changes
+}
 
+void nwm::bar_toggle_mute(Base &base) {
+    pid_t pid = fork();
+    if (pid == 0) {
+        execl("/usr/bin/wpctl", "wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@",
+              "toggle", (char *)NULL);
+        _exit(127);
+    }
+    // Optimistic display: flip the mute indicator immediately
+    const std::string &vt = base.bar.volume_text;
+    bool muted = strstr(vt.c_str(), "(M)") != nullptr;
+    int cur_pct = -1;
+    const char *colon = strchr(vt.c_str(), ':');
+    if (colon) sscanf(colon + 2, "%d", &cur_pct);
+    if (cur_pct >= 0) {
+        char buf[32];
+        snprintf(buf, sizeof(buf), "VOL: %d%%%s", cur_pct, muted ? "" : " (M)");
+        base.bar.volume_text = buf;
+    }
+    bar_draw(base);
+    bar_update_volume(base);
+}
+
+void nwm::bar_handle_scroll(Base &base, int x, int direction, Time event_time) {
+    // Check if scroll is over the volume widget
+    for (const auto& seg : base.bar.segments) {
+        if (seg.type == BarSegment::VOLUME &&
+            x >= seg.x && x < seg.x + seg.width) {
+            // Debounce: block double-fire events within 30ms
+            static Time last_vol_scroll_time = 0;
+            if (event_time != 0 && last_vol_scroll_time != 0 &&
+                event_time - last_vol_scroll_time < 30)
+                return;
+            last_vol_scroll_time = event_time;
+            bar_adjust_volume(base, direction > 0 ? -5 : 5);
+            return;
+        }
+    }
+
+    // Scroll elsewhere: switch workspace
+    int next_ws = base.current_workspace;
     if (direction > 0) {
         next_ws = (base.current_workspace + 1) % NUM_WORKSPACES;
     } else {
         next_ws = (base.current_workspace - 1 + NUM_WORKSPACES) % NUM_WORKSPACES;
     }
-
     if (next_ws != (int)base.current_workspace) {
         switch_workspace((void*)&next_ws, base);
     }

@@ -111,7 +111,7 @@ void nwm::systray_update(Base &base) {
         return;
     }
 
-    int bar_width = WIDTH(base.display, base.screen);
+    int bar_width = base.bar.width;
     int tray_y = (base.bar.height - base.systray.icon_size) / 2;
     
     // Calculate total systray width

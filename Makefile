@@ -49,7 +49,7 @@ version: src/nwm.hpp
 		{ print; in_version_block = 0 } \
 	' src/nwm.hpp > temp_nwm.hpp && mv temp_nwm.hpp src/nwm.hpp
 
-src/%.o: src/%.cpp $(DEPS) version
+src/%.o: src/%.cpp $(DEPS)
 	$(CXX) $(CXXFLAGS) $(LDFLAGS) -c $< -o $@
 
 nwm: $(OBJ)

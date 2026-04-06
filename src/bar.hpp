@@ -13,7 +13,7 @@ struct Base;
 struct BarSegment {
     int x, y, width, height;
     int workspace_index;
-    enum Type { WORKSPACE, LAYOUT, SEPARATOR } type;
+    enum Type { WORKSPACE, LAYOUT, SEPARATOR, VOLUME } type;
 };
 
 struct StatusBar {
@@ -31,9 +31,11 @@ struct StatusBar {
     int hover_segment;
     int systray_width;
     std::string status_text;
+    std::string volume_text;
 };
 
 void bar_init(Base &base);
+void bar_update_geometry(Base &base);
 void bar_cleanup(Base &base);
 void bar_draw(Base &base);
 void bar_update_workspaces(Base &base);
@@ -41,7 +43,10 @@ void bar_update_time(Base &base);
 void bar_update_status_text(Base &base);
 void bar_handle_click(Base &base, int x, int y, int button);
 void bar_handle_motion(Base &base, int x, int y);
-void bar_handle_scroll(Base &base, int direction);
+void bar_update_volume(Base &base);
+void bar_adjust_volume(Base &base, int delta_pct);
+void bar_toggle_mute(Base &base);
+void bar_handle_scroll(Base &base, int x, int direction, Time event_time = 0);
 
 }
 

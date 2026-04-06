@@ -13,6 +13,7 @@
 #include <iostream>
 #include <algorithm>
 #include <unistd.h>
+#include <sys/select.h>
 #include <sys/wait.h>
 #include <csignal>
 #include <cmath>
@@ -181,7 +182,7 @@ void nwm::monitors_init(Base &base)
                 mon.height = screen_info[i].height;
                 mon.current_workspace = i % NUM_WORKSPACES;
                 mon.master_factor = 0.5f;
-                mon.horizontal_mode = false;
+                mon.horizontal_mode = START_HORIZONTAL_MODE;
                 mon.scroll_windows_visible = SCROLL_WINDOWS_VISIBLE;
                 mon.crtc = 0;
                 base.monitors.push_back(mon);
@@ -191,6 +192,14 @@ void nwm::monitors_init(Base &base)
             }
 
             XFree(screen_info);
+
+            // Still register for XRandR events so we detect monitor changes (e.g. autorandr)
+            int event_base, error_base;
+            if (XRRQueryExtension(base.display, &event_base, &error_base)) {
+                base.xrandr_event_base = event_base;
+                XRRSelectInput(base.display, base.root, RRScreenChangeNotifyMask | RRCrtcChangeNotifyMask);
+            }
+
             return;
         }
     }
@@ -205,7 +214,7 @@ void nwm::monitors_init(Base &base)
         mon.height = HEIGHT(base.display, base.screen);
         mon.current_workspace = 0;
         mon.master_factor = 0.5f;
-        mon.horizontal_mode = false;
+        mon.horizontal_mode = START_HORIZONTAL_MODE;
         mon.scroll_windows_visible = SCROLL_WINDOWS_VISIBLE;
         mon.crtc = 0;
         base.monitors.push_back(mon);
@@ -225,7 +234,7 @@ void nwm::monitors_init(Base &base)
         mon.height = HEIGHT(base.display, base.screen);
         mon.current_workspace = 0;
         mon.master_factor = 0.5f;
-        mon.horizontal_mode = false;
+        mon.horizontal_mode = START_HORIZONTAL_MODE;
         mon.scroll_windows_visible = SCROLL_WINDOWS_VISIBLE;
         mon.crtc = 0;
         base.monitors.push_back(mon);
@@ -247,7 +256,7 @@ void nwm::monitors_init(Base &base)
             mon.height = ci->height;
             mon.current_workspace = mon.id % NUM_WORKSPACES;
             mon.master_factor = 0.5f;
-            mon.horizontal_mode = false;
+            mon.horizontal_mode = START_HORIZONTAL_MODE;
             mon.scroll_windows_visible = SCROLL_WINDOWS_VISIBLE;
             mon.crtc = sr->crtcs[i];
             base.monitors.push_back(mon);
@@ -270,7 +279,7 @@ void nwm::monitors_init(Base &base)
         mon.height = HEIGHT(base.display, base.screen);
         mon.current_workspace = 0;
         mon.master_factor = 0.5f;
-        mon.horizontal_mode = false;
+        mon.horizontal_mode = START_HORIZONTAL_MODE;
         mon.scroll_windows_visible = SCROLL_WINDOWS_VISIBLE;
         mon.crtc = 0;
         base.monitors.push_back(mon);
@@ -282,6 +291,53 @@ void nwm::monitors_update(Base &base)
     std::vector<Monitor> old_monitors = base.monitors;
     base.monitors.clear();
 
+    // Try Xinerama first if enabled, matching monitors_init behavior
+    if (base.use_xinerama) {
+        int num_screens = 0;
+        XineramaScreenInfo *screen_info = XineramaQueryScreens(base.display, &num_screens);
+
+        if (screen_info && num_screens > 0) {
+            for (int i = 0; i < num_screens; i++) {
+                Monitor mon;
+
+                // Try to preserve settings from a matching old monitor (by position)
+                bool found = false;
+                for (const auto &old_mon : old_monitors) {
+                    if (old_mon.x == screen_info[i].x_org && old_mon.y == screen_info[i].y_org) {
+                        mon.current_workspace = old_mon.current_workspace;
+                        mon.master_factor = old_mon.master_factor;
+                        mon.horizontal_mode = old_mon.horizontal_mode;
+                        mon.scroll_windows_visible = old_mon.scroll_windows_visible;
+                        found = true;
+                        break;
+                    }
+                }
+
+                if (!found) {
+                    mon.current_workspace = base.monitors.size() % NUM_WORKSPACES;
+                    mon.master_factor = 0.5f;
+                    mon.horizontal_mode = START_HORIZONTAL_MODE;
+                    mon.scroll_windows_visible = SCROLL_WINDOWS_VISIBLE;
+                }
+
+                mon.id = i;
+                mon.x = screen_info[i].x_org;
+                mon.y = screen_info[i].y_org;
+                mon.width = screen_info[i].width;
+                mon.height = screen_info[i].height;
+                mon.crtc = 0;
+                base.monitors.push_back(mon);
+
+                std::cout << "Monitor update " << i << ": " << mon.width << "x" << mon.height
+                          << " at (" << mon.x << "," << mon.y << ")\n";
+            }
+
+            XFree(screen_info);
+            goto monitors_updated;
+        }
+    }
+
+    {
     XRRScreenResources *sr = XRRGetScreenResources(base.display, base.root);
     if (!sr) return;
 
@@ -307,7 +363,8 @@ void nwm::monitors_update(Base &base)
             if (!found) {
                 mon.current_workspace = base.monitors.size() % NUM_WORKSPACES;
                 mon.master_factor = 0.5f;
-                mon.horizontal_mode = false;
+                mon.horizontal_mode = START_HORIZONTAL_MODE;
+                mon.scroll_windows_visible = SCROLL_WINDOWS_VISIBLE;
             }
 
             mon.id = base.monitors.size();
@@ -333,11 +390,14 @@ void nwm::monitors_update(Base &base)
         mon.height = HEIGHT(base.display, base.screen);
         mon.current_workspace = 0;
         mon.master_factor = 0.5f;
-        mon.horizontal_mode = false;
+        mon.horizontal_mode = START_HORIZONTAL_MODE;
+        mon.scroll_windows_visible = SCROLL_WINDOWS_VISIBLE;
         mon.crtc = 0;
         base.monitors.push_back(mon);
     }
+    } // end XRandR block
 
+monitors_updated:
     if (base.current_monitor >= (int)base.monitors.size()) {
         base.current_monitor = base.monitors.size() - 1;
     }
@@ -351,12 +411,12 @@ void nwm::monitors_update(Base &base)
         }
     }
 
+    update_struts(base);
     if (base.horizontal_mode) {
         tile_horizontal(base);
     } else {
         tile_windows(base);
     }
-    update_struts(base);
 }
 
 nwm::Monitor* nwm::get_monitor_at_point(Base &base, int x, int y)
@@ -744,7 +804,6 @@ void nwm::workspace_init(Base &base)
     for (auto &ws : base.workspaces) {
         ws.focused_window = nullptr;
         ws.scroll_offset = 0;
-        ws.scroll_maximized = false;
     }
     base.current_workspace = 0;
     base.overview_mode = false;
@@ -764,8 +823,62 @@ void nwm::toggle_scroll_maximize(void *arg, Base &base)
     (void)arg;
     if (!base.horizontal_mode) return;
     auto &current_ws = get_current_workspace(base);
-    current_ws.scroll_maximized = !current_ws.scroll_maximized;
-    current_ws.scroll_offset = 0;
+    if (!current_ws.focused_window) return;
+
+    // Toggle only the focused window
+    for (auto &w : current_ws.windows) {
+        if (w.window == current_ws.focused_window->window) {
+            w.scroll_maximized = !w.scroll_maximized;
+            break;
+        }
+    }
+
+    // Scroll so the focused window is at the left edge
+    if (!current_ws.focused_window->is_floating &&
+        !current_ws.focused_window->is_fullscreen) {
+        Monitor *mon = get_current_monitor(base);
+        if (mon) {
+            int scroll_visible = mon->scroll_windows_visible;
+            if (scroll_visible < 1) scroll_visible = 1;
+
+            int usable_width = mon->width;
+            if (mon->id >= 0 && mon->id < (int)base.struts.size()) {
+                int screen_width = WIDTH(base.display, base.screen);
+                int strut_left = 0, strut_right = 0;
+                int raw_left = base.struts[mon->id].left;
+                int raw_right = base.struts[mon->id].right;
+                if (raw_left > 0 && raw_left > mon->x)
+                    strut_left = std::min(raw_left - mon->x, mon->width);
+                if (raw_right > 0) {
+                    int strut_right_abs = screen_width - raw_right;
+                    if (strut_right_abs < mon->x + mon->width)
+                        strut_right = std::min((mon->x + mon->width) - strut_right_abs, mon->width);
+                }
+                usable_width = mon->width - strut_left - strut_right;
+                if (usable_width < 10) usable_width = mon->width;
+            }
+
+            int base_window_width = usable_width / scroll_visible;
+            int normal_width = (int)(base_window_width * mon->master_factor * 2.0f);
+            if (normal_width < 200) normal_width = 200;
+            if (normal_width > usable_width) normal_width = usable_width;
+
+            // Accumulate widths of tiled windows before the focused window
+            int accumulated_offset = 0;
+            for (auto &w : current_ws.windows) {
+                if (w.window == current_ws.focused_window->window) break;
+                if (!w.is_floating && !w.is_fullscreen && w.monitor == mon->id) {
+                    accumulated_offset += w.scroll_maximized ? usable_width : normal_width;
+                }
+            }
+
+            current_ws.scroll_offset = accumulated_offset;
+            if (current_ws.scroll_offset < 0) current_ws.scroll_offset = 0;
+        }
+    } else {
+        current_ws.scroll_offset = 0;
+    }
+
     tile_horizontal(base);
 }
 
@@ -905,6 +1018,24 @@ void nwm::switch_workspace(void *arg, Base &base)
     bar_update_workspaces(base);
 
     XSync(base.display, False);
+}
+
+void nwm::switch_workspace_next(void *arg, Base &base)
+{
+    (void)arg;
+    static int target;
+    target = (int)base.current_workspace + 1;
+    if (target >= NUM_WORKSPACES) target = 0;
+    switch_workspace((void*)&target, base);
+}
+
+void nwm::switch_workspace_prev(void *arg, Base &base)
+{
+    (void)arg;
+    static int target;
+    target = (int)base.current_workspace - 1;
+    if (target < 0) target = NUM_WORKSPACES - 1;
+    switch_workspace((void*)&target, base);
 }
 
 void nwm::move_to_workspace(void *arg, Base &base)
@@ -1055,6 +1186,18 @@ void nwm::spawn(void *arg, nwm::Base &base)
     }
 
     XSetInputFocus(base.display, base.root, RevertToPointerRoot, CurrentTime);
+}
+
+void nwm::autostart(nwm::Base &base)
+{
+    for (int i = 0; autostart_programs[i] != NULL; i++) {
+        if (fork() == 0) {
+            setsid();
+            execl("/bin/sh", "sh", "-c", autostart_programs[i], (char *)NULL);
+            perror("execl failed");
+            exit(1);
+        }
+    }
 }
 
 void nwm::toggle_gap(void *arg, nwm::Base &base)
@@ -1589,6 +1732,42 @@ void nwm::handle_key_press(XKeyEvent *e, Base &base)
     }
 }
 
+static void complete_horizontal_drag(nwm::Base &base, int x_root);
+
+void nwm::handle_key_release(XKeyEvent *e, Base &base)
+{
+    if (!base.dragging || !base.horizontal_mode) return;
+
+    KeySym sym = XLookupKeysym(e, 0);
+    bool is_modkey = (sym == XK_Super_L || sym == XK_Super_R ||
+                      sym == XK_Hyper_L || sym == XK_Hyper_R ||
+                      sym == XK_Alt_L   || sym == XK_Alt_R   ||
+                      sym == XK_Meta_L  || sym == XK_Meta_R);
+    if (!is_modkey) return;
+
+    // Query current pointer position since we have no button event
+    Window root_ret, child_ret;
+    int root_x, root_y, win_x, win_y;
+    unsigned int mask;
+    if (!XQueryPointer(base.display, base.root, &root_ret, &child_ret,
+                       &root_x, &root_y, &win_x, &win_y, &mask))
+        return;
+
+    XUngrabPointer(base.display, CurrentTime);
+    XDefineCursor(base.display, base.root, base.cursor);
+
+    complete_horizontal_drag(base, root_x);
+
+    tile_horizontal(base);
+    base.dragging = false;
+    base.drag_window = None;
+
+    if (base.focused_window)
+        XRaiseWindow(base.display, base.focused_window->window);
+
+    XFlush(base.display);
+}
+
 void nwm::reload_config(void *arg, nwm::Base &base)
 {
     (void)arg;
@@ -1606,8 +1785,9 @@ void nwm::reload_config(void *arg, nwm::Base &base)
 void nwm::handle_button_press(XButtonEvent *e, Base &base)
 {
 
-    if ((e->state & MODKEY) && (e->button == Button4 || e->button == Button5)) {
-        if (base.horizontal_mode) {
+    if (e->button == Button4 || e->button == Button5) {
+        bool has_mod = (e->state & MODKEY);
+        if (base.horizontal_mode && has_mod) {
             if (e->button == Button4) {
                 scroll_left(nullptr, base);
             } else {
@@ -1615,15 +1795,16 @@ void nwm::handle_button_press(XButtonEvent *e, Base &base)
             }
             return;
         }
+
     }
 
     if (e->window == base.bar.window) {
         if (e->button == Button1) {
             bar_handle_click(base, e->x, e->y, e->button);
         } else if (e->button == Button4) {
-            bar_handle_scroll(base, -1);
+            bar_handle_scroll(base, e->x, -1, e->time);
         } else if (e->button == Button5) {
-            bar_handle_scroll(base, 1);
+            bar_handle_scroll(base, e->x, 1, e->time);
         }
         return;
     }
@@ -1708,6 +1889,94 @@ void nwm::handle_button_press(XButtonEvent *e, Base &base)
     }
 }
 
+// Swap the dragged tiled window with whichever tiled slot x_root lands on.
+// Used by both button-release and mod-key-release code paths.
+static void complete_horizontal_drag(nwm::Base &base, int x_root)
+{
+    if (!base.dragging) return;
+
+    auto &current_ws = nwm::get_current_workspace(base);
+
+    int dragged_idx = -1;
+    for (size_t i = 0; i < current_ws.windows.size(); ++i) {
+        if (current_ws.windows[i].window == base.drag_window) {
+            dragged_idx = (int)i;
+            break;
+        }
+    }
+    if (dragged_idx < 0) return;
+    if (current_ws.windows[dragged_idx].is_floating ||
+        current_ws.windows[dragged_idx].is_fullscreen) return;
+
+    nwm::Monitor *mon = nwm::get_current_monitor(base);
+    if (!mon) return;
+
+    // Compute usable_width / x_start matching tile_horizontal
+    int usable_width = mon->width;
+    int x_start = mon->x;
+    if (mon->id >= 0 && mon->id < (int)base.struts.size()) {
+        int screen_width = WIDTH(base.display, base.screen);
+        int strut_left = 0, strut_right = 0;
+        int raw_left  = base.struts[mon->id].left;
+        int raw_right = base.struts[mon->id].right;
+        if (raw_left > 0 && raw_left > mon->x)
+            strut_left = std::min(raw_left - mon->x, mon->width);
+        if (raw_right > 0) {
+            int strut_right_abs = screen_width - raw_right;
+            if (strut_right_abs < mon->x + mon->width)
+                strut_right = std::min((mon->x + mon->width) - strut_right_abs, mon->width);
+        }
+        usable_width = mon->width - strut_left - strut_right;
+        if (usable_width < 10) usable_width = mon->width;
+        x_start = mon->x + strut_left;
+    }
+
+    int scroll_visible = mon->scroll_windows_visible;
+    if (scroll_visible < 1) scroll_visible = 1;
+    int base_window_width = usable_width / scroll_visible;
+    int normal_width = (int)(base_window_width * mon->master_factor * 2.0f);
+    if (normal_width < 200) normal_width = 200;
+    if (normal_width > usable_width) normal_width = usable_width;
+
+    // Ordered list of tiled window indices on this monitor
+    std::vector<int> tiled_indices;
+    for (size_t i = 0; i < current_ws.windows.size(); ++i) {
+        if (!current_ws.windows[i].is_floating &&
+            !current_ws.windows[i].is_fullscreen &&
+            current_ws.windows[i].monitor == mon->id)
+            tiled_indices.push_back((int)i);
+    }
+    if (tiled_indices.empty()) return;
+
+    int dragged_tiled_pos = -1;
+    for (int ti = 0; ti < (int)tiled_indices.size(); ++ti) {
+        if (tiled_indices[ti] == dragged_idx) { dragged_tiled_pos = ti; break; }
+    }
+    if (dragged_tiled_pos < 0) return;
+
+    // Which tiled slot is the pointer over? Use accumulated widths for variable-width windows
+    int drop_x = x_root - x_start + current_ws.scroll_offset;
+    int target_tiled_pos = (int)tiled_indices.size() - 1;
+    int acc = 0;
+    for (int ti = 0; ti < (int)tiled_indices.size(); ++ti) {
+        auto &tw = current_ws.windows[tiled_indices[ti]];
+        int ww = tw.scroll_maximized ? usable_width : normal_width;
+        acc += ww;
+        if (drop_x < acc) {
+            target_tiled_pos = ti;
+            break;
+        }
+    }
+
+    if (target_tiled_pos != dragged_tiled_pos) {
+        int swap_with = tiled_indices[target_tiled_pos];
+        std::swap(current_ws.windows[dragged_idx], current_ws.windows[swap_with]);
+        // Dragged window content is now at swap_with; refresh focused pointer
+        current_ws.focused_window = &current_ws.windows[swap_with];
+        base.focused_window       = &current_ws.windows[swap_with];
+    }
+}
+
 void nwm::handle_button_release(XButtonEvent *e, Base &base)
 {
     if (!base.dragging && !base.resizing) return;
@@ -1753,16 +2022,12 @@ void nwm::handle_button_release(XButtonEvent *e, Base &base)
                     int target_idx = -1;
 
                     if (base.horizontal_mode) {
-                        Monitor *mon = get_current_monitor(base);
-                        if (mon) {
-                            int window_width = mon->width / 2;
-                            int window_center_x = e->x_root;
-                            target_idx = (window_center_x + current_ws.scroll_offset) / window_width;
-                        }
+                        complete_horizontal_drag(base, e->x_root);
+                        goto cleanup;
                     } else {
                         Monitor *mon = get_monitor_at_point(base, e->x_root, e->y_root);
                         if (!mon) mon = get_current_monitor(base);
-                        if (!mon) return;
+                        if (!mon) goto cleanup;
 
                         int bar_height = base.bar_visible ? base.bar.height : 0;
 
@@ -1823,10 +2088,10 @@ void nwm::handle_button_release(XButtonEvent *e, Base &base)
 
             if (!is_floating && current_ws.windows.size() >= 1) {
                 Monitor *mon = get_current_monitor(base);
-                if (!mon) return;
+                if (!mon) goto cleanup;
 
                 XWindowAttributes attr;
-                if (!XGetWindowAttributes(base.display, base.drag_window, &attr)) return;
+                if (!XGetWindowAttributes(base.display, base.drag_window, &attr)) goto cleanup;
 
                 if (base.horizontal_mode) {
                     int scroll_visible = mon->scroll_windows_visible;
@@ -1850,6 +2115,7 @@ void nwm::handle_button_release(XButtonEvent *e, Base &base)
             }
         }
 
+    cleanup:
         if (base.horizontal_mode) {
             tile_horizontal(base);
         } else {
@@ -2014,6 +2280,56 @@ void nwm::handle_enter_notify(XCrossingEvent *e, Base &base)
     for (auto &w : current_ws.windows) {
         if (e->window == w.window) {
             focus_window(&w, base);
+
+            // In scrolling mode, scroll to ensure the focused window is fully visible
+            if (base.horizontal_mode && !w.is_floating && !w.is_fullscreen) {
+                Monitor *mon = get_current_monitor(base);
+                if (mon) {
+                    // Compute usable_width the same way tile_horizontal does (accounting for struts)
+                    int usable_width = mon->width;
+                    if (mon->id >= 0 && mon->id < (int)base.struts.size()) {
+                        int screen_width = WIDTH(base.display, base.screen);
+                        int strut_left = 0, strut_right = 0;
+                        int raw_left = base.struts[mon->id].left;
+                        int raw_right = base.struts[mon->id].right;
+                        if (raw_left > 0 && raw_left > mon->x)
+                            strut_left = std::min(raw_left - mon->x, mon->width);
+                        if (raw_right > 0) {
+                            int strut_right_abs = screen_width - raw_right;
+                            if (strut_right_abs < mon->x + mon->width)
+                                strut_right = std::min((mon->x + mon->width) - strut_right_abs, mon->width);
+                        }
+                        usable_width = mon->width - strut_left - strut_right;
+                        if (usable_width < 10) usable_width = mon->width;
+                    }
+
+                    int scroll_visible = mon->scroll_windows_visible;
+                    if (scroll_visible < 1) scroll_visible = 1;
+                    int base_window_width = usable_width / scroll_visible;
+                    int normal_width = (int)(base_window_width * mon->master_factor * 2.0f);
+                    if (normal_width < 200) normal_width = 200;
+                    if (normal_width > usable_width) normal_width = usable_width;
+
+                    // Find tiled index and accumulated X of this window
+                    int win_left = 0;
+                    for (auto &ww : current_ws.windows) {
+                        if (ww.window == w.window) break;
+                        if (!ww.is_floating && !ww.is_fullscreen && ww.monitor == mon->id) {
+                            win_left += ww.scroll_maximized ? usable_width : normal_width;
+                        }
+                    }
+                    int win_width = w.scroll_maximized ? usable_width : normal_width;
+                    int win_right = win_left + win_width;
+                    int view_left = current_ws.scroll_offset;
+                    int view_right = view_left + usable_width;
+
+                    if (win_left < view_left) {
+                        animate_scroll(base, win_left);
+                    } else if (win_right > view_right) {
+                        animate_scroll(base, win_right - usable_width);
+                    }
+                }
+            }
             break;
         }
     }
@@ -2272,7 +2588,7 @@ void nwm::init(Base &base)
     base.running = false;
     base.restart = false;
     base.master_factor = 0.5f;
-    base.horizontal_mode = false;
+    base.horizontal_mode = START_HORIZONTAL_MODE;
     base.widget = WIDGET;
     base.bar_visible = true;
     base.bar_position = BAR_POSITION;
@@ -2421,6 +2737,7 @@ void nwm::init(Base &base)
     }
     update_struts(base);
     bar_draw(base);
+    autostart(base);
 }
 
 void nwm::cleanup(Base &base)
@@ -2640,6 +2957,7 @@ void nwm::manage_window(Window window, Base &base)
     w.pre_fs_width = 0;
     w.pre_fs_height = 0;
     w.pre_fs_floating = false;
+    w.scroll_maximized = false;
 
     w.monitor = target_monitor;
 
@@ -2745,7 +3063,7 @@ void nwm::run(Base &base)
     XSelectInput(base.display, base.root,
                  SubstructureRedirectMask | SubstructureNotifyMask |
                  ButtonPressMask | ButtonReleaseMask | PointerMotionMask |
-                 EnterWindowMask | KeyPressMask | PropertyChangeMask);
+                 EnterWindowMask | KeyPressMask | KeyReleaseMask | PropertyChangeMask);
 
     XSelectInput(base.display, base.bar.window,
                  ExposureMask | ButtonPressMask | ButtonReleaseMask |
@@ -2759,8 +3077,16 @@ void nwm::run(Base &base)
         bool has_animations = base.anim_manager && !base.anim_manager->animations.empty();
 
         if (!has_animations && !XPending(base.display)) {
-            XEvent e;
-            XPeekEvent(base.display, &e);
+            int x11_fd = ConnectionNumber(base.display);
+            fd_set fds;
+            FD_ZERO(&fds);
+            FD_SET(x11_fd, &fds);
+            struct timeval tv;
+            tv.tv_sec = 5;
+            tv.tv_usec = 0;
+            if (select(x11_fd + 1, &fds, nullptr, nullptr, &tv) == 0) {
+                bar_needs_update = true;
+            }
         }
         while (XPending(base.display)) {
             XEvent e;
@@ -2769,6 +3095,8 @@ void nwm::run(Base &base)
             if (e.type == base.xrandr_event_base + RRScreenChangeNotify ||
                     e.type == base.xrandr_event_base + RRNotify) {
                 monitors_update(base);
+                bar_update_geometry(base);
+                systray_update(base);
                 bar_draw(base);
                 continue;
             }
@@ -2798,6 +3126,9 @@ void nwm::run(Base &base)
             case KeyPress:
                 handle_key_press(&e.xkey, base);
                 break;
+            case KeyRelease:
+                handle_key_release(&e.xkey, base);
+                break;
             case ButtonPress:
                 handle_button_press(&e.xbutton, base);
                 break;
@@ -2805,6 +3136,8 @@ void nwm::run(Base &base)
                 handle_button_release(&e.xbutton, base);
                 break;
             case MotionNotify:
+                // Compress motion events - skip to latest pending
+                while (XCheckTypedEvent(base.display, MotionNotify, &e)) {}
                 handle_motion_notify(&e.xmotion, base);
                 break;
             case EnterNotify:
@@ -2827,6 +3160,7 @@ void nwm::run(Base &base)
 
         if (bar_needs_update) {
             base.bar.systray_width = systray_get_width(base);
+            bar_update_volume(base);
             bar_draw(base);
             bar_needs_update = false;
         }

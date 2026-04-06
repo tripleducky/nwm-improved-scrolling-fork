@@ -46,6 +46,7 @@ struct ManagedWindow {
     int pre_fs_x, pre_fs_y;
     int pre_fs_width, pre_fs_height;
     bool pre_fs_floating;
+    bool scroll_maximized;
     
     // Title bar support
     TitleBar titlebar;
@@ -68,7 +69,6 @@ struct Workspace {
     std::vector<ManagedWindow> windows;
     ManagedWindow* focused_window;
     int scroll_offset;
-    bool scroll_maximized;
 };
 
 struct Base {
@@ -172,12 +172,15 @@ void scroll_right(void *arg, Base &base);
 void move_horizontal(void *arg, Base &base, bool forward, bool window_based, bool animate, bool change_focus);
 
 void switch_workspace(void *arg, Base &base);
+void switch_workspace_next(void *arg, Base &base);
+void switch_workspace_prev(void *arg, Base &base);
 void move_to_workspace(void *arg, Base &base);
 void workspace_init(Base &base);
 Workspace& get_current_workspace(Base &base);
 void toggle_scroll_maximize(void *arg, Base &base);
 
 void handle_key_press(XKeyEvent *e, Base &base);
+void handle_key_release(XKeyEvent *e, Base &base);
 void handle_button_press(XButtonEvent *e, Base &base);
 void handle_button_release(XButtonEvent *e, Base &base);
 void handle_motion_notify(XMotionEvent *e, Base &base);
@@ -193,6 +196,7 @@ void handle_property_notify(XPropertyEvent *e, Base &base);
 void setup_ewmh(Base &base);
 void reload_config(void *arg, Base &base);
 void spawn(void *arg, Base &base);
+void autostart(Base &base);
 void setup_keys(Base &base);
 void run(Base &base);
 void init(Base &base);

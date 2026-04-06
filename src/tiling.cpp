@@ -78,23 +78,28 @@ void nwm::tile_horizontal(Base &base) {
         if (scroll_visible < 1) scroll_visible = 1;
 
         int base_window_width = usable_width / scroll_visible;
-        int window_width = current_ws.scroll_maximized ? usable_width : (int)(base_window_width * mon.master_factor);
+        int normal_window_width = (int)(base_window_width * mon.master_factor * 2.0f);
+        if (normal_window_width < 200) normal_window_width = 200;
+        if (normal_window_width > usable_width) normal_window_width = usable_width;
 
-        if (window_width < 200) window_width = 200;
-        if (window_width > usable_width) window_width = usable_width;
-
-        int num_tiled = tiled_windows.size();
-        bool all_fit = (num_tiled <= scroll_visible);
-        if (all_fit && !current_ws.scroll_maximized) {
-            current_ws.scroll_offset = 0;
-            window_width = (int)(base_window_width * mon.master_factor);
+        // Compute total content width to determine if scrolling is needed
+        int total_content_width = 0;
+        for (auto *w : tiled_windows) {
+            total_content_width += w->scroll_maximized ? usable_width : normal_window_width;
         }
 
+        bool all_fit = (total_content_width <= usable_width);
+        if (all_fit) {
+            current_ws.scroll_offset = 0;
+        }
+
+        int accumulated_x = 0;
         for (size_t i = 0; i < tiled_windows.size(); ++i) {
+            int this_width = tiled_windows[i]->scroll_maximized ? usable_width : normal_window_width;
             int scroll_offset = all_fit ? 0 : current_ws.scroll_offset;
-            int x_pos = x_start + i * window_width - scroll_offset + base.gaps;
+            int x_pos = x_start + accumulated_x - scroll_offset + base.gaps;
             int y_pos = y_start + base.gaps;
-            int win_width = window_width - 2 * base.gaps - 2 * base.border_width;
+            int win_width = this_width - 2 * base.gaps - 2 * base.border_width;
             int win_height = usable_height - 2 * base.gaps - 2 * base.border_width;
 
             if (win_width < 1) win_width = 1;
@@ -113,6 +118,7 @@ void nwm::tile_horizontal(Base &base) {
                 tiled_windows[i]->titlebar.width = win_width;
                 nwm::titlebar_draw(tiled_windows[i], base);
             }
+            accumulated_x += this_width;
         }
     }
 
@@ -326,50 +332,103 @@ void nwm::move_horizontal(void *arg, Base &base, bool forward, bool window_based
             int scroll_visible = mon->scroll_windows_visible;
             if (scroll_visible < 1) scroll_visible = 1;
 
-            int base_window_width = mon->width / scroll_visible;
-            int window_width = current_ws.scroll_maximized ? mon->width : (int)(base_window_width * mon->master_factor);
+            int usable_width = mon->width;
+            // Account for struts like tile_horizontal does
+            if (mon->id >= 0 && mon->id < (int)base.struts.size()) {
+                int screen_width = WIDTH(base.display, base.screen);
+                int strut_left = 0, strut_right = 0;
+                int raw_left = base.struts[mon->id].left;
+                int raw_right = base.struts[mon->id].right;
+                if (raw_left > 0 && raw_left > mon->x)
+                    strut_left = std::min(raw_left - mon->x, mon->width);
+                if (raw_right > 0) {
+                    int strut_right_abs = screen_width - raw_right;
+                    if (strut_right_abs < mon->x + mon->width)
+                        strut_right = std::min((mon->x + mon->width) - strut_right_abs, mon->width);
+                }
+                usable_width = mon->width - strut_left - strut_right;
+                if (usable_width < 10) usable_width = mon->width;
+            }
 
-            int tiled_idx = 0;
-            for (int i = 0; i <= target_idx; ++i) {
-                if (!all_windows[i]->is_floating && !all_windows[i]->is_fullscreen) {
-                    if (i == target_idx) break;
-                    tiled_idx++;
+            int base_window_width = usable_width / scroll_visible;
+            int normal_width = (int)(base_window_width * mon->master_factor * 2.0f);
+            if (normal_width < 200) normal_width = 200;
+            if (normal_width > usable_width) normal_width = usable_width;
+
+            // Accumulate widths of tiled windows before the target window
+            int accumulated = 0;
+            for (size_t i = 0; i < all_windows.size(); ++i) {
+                if ((int)i == target_idx) break;
+                if (!all_windows[i]->is_floating && !all_windows[i]->is_fullscreen && all_windows[i]->monitor == mon->id) {
+                    accumulated += all_windows[i]->scroll_maximized ? usable_width : normal_width;
                 }
             }
 
-            target_offset = tiled_idx * window_width;
-
-            if (target_offset < current_ws.scroll_offset) {
-                target_offset = target_offset;
-            } else if (target_offset + window_width > current_ws.scroll_offset + mon->width) {
-                target_offset = target_offset + window_width - mon->width;
+            // Only scroll if the target window is not already fully visible
+            int target_win_width = all_windows[target_idx]->scroll_maximized ? usable_width : normal_width;
+            if (accumulated < current_ws.scroll_offset) {
+                // Target is left of current view: scroll left to show its left edge
+                target_offset = accumulated;
+            } else if (accumulated + target_win_width > current_ws.scroll_offset + usable_width) {
+                // Target extends beyond right edge: scroll right just enough
+                target_offset = accumulated + target_win_width - usable_width;
             } else {
+                // Target is already fully visible: don't scroll
                 target_offset = current_ws.scroll_offset;
             }
+
+            if (target_offset < 0) target_offset = 0;
         }
     } else {
-        int scroll_amount;
-        if (current_ws.scroll_maximized) {
-            scroll_amount = mon->width;
-        } else {
-            int scroll_visible = mon->scroll_windows_visible;
-            if (scroll_visible < 1) scroll_visible = 1;
-
-            int base_window_width = mon->width / scroll_visible;
-            scroll_amount = (int)(base_window_width * mon->master_factor);
+        int usable_width = mon->width;
+        if (mon->id >= 0 && mon->id < (int)base.struts.size()) {
+            int screen_width = WIDTH(base.display, base.screen);
+            int strut_left = 0, strut_right = 0;
+            int raw_left = base.struts[mon->id].left;
+            int raw_right = base.struts[mon->id].right;
+            if (raw_left > 0 && raw_left > mon->x)
+                strut_left = std::min(raw_left - mon->x, mon->width);
+            if (raw_right > 0) {
+                int strut_right_abs = screen_width - raw_right;
+                if (strut_right_abs < mon->x + mon->width)
+                    strut_right = std::min((mon->x + mon->width) - strut_right_abs, mon->width);
+            }
+            usable_width = mon->width - strut_left - strut_right;
+            if (usable_width < 10) usable_width = mon->width;
         }
 
-        if (forward) {
-            int scroll_visible = mon->scroll_windows_visible;
-            if (scroll_visible < 1) scroll_visible = 1;
+        int scroll_visible = mon->scroll_windows_visible;
+        if (scroll_visible < 1) scroll_visible = 1;
+        int base_window_width = usable_width / scroll_visible;
+        int normal_width = (int)(base_window_width * mon->master_factor * 2.0f);
+        if (normal_width < 200) normal_width = 200;
+        if (normal_width > usable_width) normal_width = usable_width;
 
-            int base_window_width = mon->width / scroll_visible;
-            int window_width = current_ws.scroll_maximized ? mon->width : (int)(base_window_width * mon->master_factor);
-            int total_width = current_ws.windows.size() * window_width;
-            int max_scroll = std::max(0, total_width - mon->width);
-            target_offset = std::min(max_scroll, current_ws.scroll_offset + scroll_amount);
+        // Build cumulative boundaries from per-window widths
+        std::vector<int> boundaries;
+        boundaries.push_back(0);
+        int acc = 0;
+        for (auto &w : current_ws.windows) {
+            if (!w.is_floating && !w.is_fullscreen && w.monitor == mon->id) {
+                acc += w.scroll_maximized ? usable_width : normal_width;
+                boundaries.push_back(acc);
+            }
+        }
+        int total_width = acc;
+        int max_scroll = std::max(0, total_width - usable_width);
+
+        if (forward) {
+            int next_boundary = total_width;
+            for (int b : boundaries) {
+                if (b > current_ws.scroll_offset) { next_boundary = b; break; }
+            }
+            target_offset = std::min(max_scroll, next_boundary);
         } else {
-            target_offset = std::max(0, current_ws.scroll_offset - scroll_amount);
+            int prev_boundary = 0;
+            for (int bi = (int)boundaries.size() - 1; bi >= 0; --bi) {
+                if (boundaries[bi] < current_ws.scroll_offset) { prev_boundary = boundaries[bi]; break; }
+            }
+            target_offset = std::max(0, prev_boundary);
         }
     }
 
